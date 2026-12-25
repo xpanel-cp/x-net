@@ -60,7 +60,7 @@ PANEL_URL=""
 # panel database, and the panel opens whatever port it actually binds at runtime.
 REVERSE_CONTROL_PORT="8443"
 # Pinned sing-box core version installed/verified by install_singbox.
-SINGBOX_VERSION="1.14.0"
+SINGBOX_VERSION="1.14.1"
 # X-NET ships a PREBUILT sing-box core that already includes the with_v2ray_api
 # build tag (required for authoritative per-UUID V2Ray Stats accounting — the
 # official upstream release binaries do NOT include it). We download it from this
