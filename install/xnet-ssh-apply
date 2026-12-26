@@ -13,6 +13,7 @@
 #
 #  Exit codes: 0 = success, 1 = usage/input error, 2 = partial apply error
 # ============================================================
+# XNET_SSH_APPLY_VERSION=11  (v11: the main-sshd tunnel Match block excludes administrators by GROUP — sudo/admin/wheel/google-sudoers/xnet-admins — instead of an admin username that was never set, which forced the operator's own sudo account onto /bin/cat after an install; it now covers every panel protocol group and enables password auth for those accounts only; the main sshd_config is snapshotted and checked with `sshd -t` before any restart, and restored on failure; ports are also opened in a plain iptables INPUT chain when no ufw/firewalld is active, unless the installer stored "no" in /etc/xnet/ssh-firewall.conf; a dropbear build without -c is no longer started, since it would give accounts a shell)
 # XNET_SSH_APPLY_VERSION=10  (v10: kill the previous stunnel4 process explicitly before restarting it — its sysv init script does not reliably release the port itself, so every apply after the first failed with "Address already in use" and silently kept serving the STALE cert/port config instead of the one just written)
 # XNET_SSH_APPLY_VERSION=9   (v9: the per-account stats block moves into the SSH banner itself — per-account banner files selected by `Match User`, because session-channel output never reaches SSH-tunnel clients)
 # XNET_SSH_APPLY_VERSION=8   (v8: apply the panel's banner setting — write /etc/ssh/xnet-banner.txt + set Banner directive in all sshd configs + Dropbear -b flag; also install per-user info profile.d script)
@@ -124,18 +125,69 @@ stop_unit() {
   esac
 }
 
+# The installer asks once whether SSH ports may be opened in a plain iptables
+# INPUT chain and stores the answer here (XNET_SSH_IPTABLES=yes|no). A missing
+# file means "yes" — the installer's default — so a server installed before the
+# question existed behaves like one that accepted it.
+XNET_SSH_FW_CONF="/etc/xnet/ssh-firewall.conf"
+
+# ssh_iptables_allowed reports whether open_fw_port may add iptables rules. The
+# file is parsed, never sourced: this script runs as root.
+ssh_iptables_allowed() {
+  local v="yes"
+  if [ -f "$XNET_SSH_FW_CONF" ]; then
+    v="$(sed -n 's/^[[:space:]]*XNET_SSH_IPTABLES[[:space:]]*=[[:space:]]*//p' "$XNET_SSH_FW_CONF" 2>/dev/null \
+      | tail -n 1 | tr -d "\"' \r" | tr '[:upper:]' '[:lower:]')"
+  fi
+  case "$v" in
+    no|n|false|0|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# iptables_allow_tcp inserts an ACCEPT rule for a TCP port at the top of the
+# INPUT chain of one iptables family, once (-C first, so repeated applies add
+# nothing). It acts only when that chain actually filters — a DROP/REJECT policy
+# or rule — so an open host does not collect rules it has no use for.
+iptables_allow_tcp() {
+  local bin="$1" p="$2"
+  command -v "$bin" >/dev/null 2>&1 || return 0
+  "$bin" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)' || return 0
+  "$bin" -C INPUT -p tcp --dport "$p" -j ACCEPT >/dev/null 2>&1 && return 0
+  if "$bin" -I INPUT -p tcp --dport "$p" -j ACCEPT >/dev/null 2>&1; then
+    log "Firewall: ${bin} INPUT now accepts tcp/${p}"
+  else
+    log "warning: could not add a ${bin} INPUT rule for tcp/${p}"
+  fi
+}
+
 # open_fw_port opens a TCP port in whichever firewall is active (ufw or
-# firewalld). Best-effort and idempotent; does nothing if no managed firewall is
-# running. Used so a port change from the panel never silently locks out access.
+# firewalld), or — when neither is running — in a plain iptables INPUT chain.
+# Best-effort and idempotent. Used so a port change from the panel never
+# silently locks out access.
+#
+# The iptables branch is for images that ship a REJECT-everything INPUT chain
+# with no ufw/firewalld in front of it (Oracle Cloud's Ubuntu image is the
+# common one): there a new SSH or Dropbear port was unreachable however
+# correctly the service listened. It is skipped when ufw or firewalld is active,
+# because they own the chain then and a rule beside them would be wiped or
+# fight them. The rule is not saved with netfilter-persistent: the panel re-runs
+# this script on every start, which restores it after a reboot.
 open_fw_port() {
-  local p="$1"
+  local p="$1" managed=0
   [[ "$p" =~ ^[0-9]+$ ]] || return 0
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow "${p}/tcp" >/dev/null 2>&1 || true
+    managed=1
   fi
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     firewall-cmd --permanent --add-port="${p}/tcp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
+    managed=1
+  fi
+  if [ "$managed" = "0" ] && ssh_iptables_allowed; then
+    iptables_allow_tcp iptables "$p"
+    iptables_allow_tcp ip6tables "$p"
   fi
 }
 
@@ -168,6 +220,16 @@ ensure_login_group_membership() {
   done
 }
 
+# The panel's protocol groups. Every SSH account the panel creates is in exactly
+# one of them; nothing else on the host is.
+XNET_TUNNEL_GROUPS="ssh-tcp-users ssh-ws-users ssh-tls-users ssh-slowdns-users ssh-dropbear-users"
+
+# Groups whose members are administrators of this host and keep a real shell on
+# the main sshd. xnet-admins is the installer's own group for an operator who is
+# in none of the others (see install.sh harden_main_sshd); the panel never adds
+# anyone to it, and it refuses to create or adopt an account in any of them.
+XNET_ADMIN_GROUPS="sudo admin wheel google-sudoers xnet-admins"
+
 # harden_tunnel_accounts stops panel SSH accounts from getting an interactive
 # shell on the MAIN sshd (the SSH TCP port).
 #
@@ -181,12 +243,23 @@ ensure_login_group_membership() {
 # away the operator's own shell on the next restart — a lockout, delivered by a
 # hardening step. So the directive is confined to a Match block.
 #
-# WHY THE EXCLUSIONS: `Match Group ssh-tcp-users` alone is not safe either,
-# because ensure_login_group_membership deliberately ADDS root and the panel's
-# configured SSH admin to that very group (that is the anti-lockout for
-# AllowGroups). Matching the group without excluding them would hit exactly the
-# two accounts that must keep a shell. Match criteria are ANDed, so adding
-# `User *,!root,!<admin>` narrows it to the panel's tunnel accounts.
+# WHO IT MATCHES: members of any panel protocol group — not ssh-tcp-users alone,
+# so an account of another protocol still gets no shell here if AllowGroups is
+# ever removed — EXCEPT members of an administrator group, and never root.
+#
+# WHY THE EXCLUSION IS BY GROUP: the installer and ensure_login_group_membership
+# deliberately put the operator's own accounts into ssh-tcp-users (the
+# anti-lockout for AllowGroups). The block used to exclude only root plus
+# XNET_SSH_ADMIN_USER — a variable nothing ever sets — so the operator's normal
+# sudo account (ubuntu, opc, debian, ...) matched, and the next restart turned
+# its login into /bin/cat: an admin locked out by an install. A negated group
+# wins in OpenSSH (`Match Group a,!b` is false for any member of b), and the
+# panel itself can never place an account in one of those groups.
+#
+# A same-named personal group is not an administrator group: on a host with no
+# real `admin` group, a tunnel account called `admin` got a private group of
+# that name from useradd, and excluding it would hand that account a shell. So a
+# name is dropped from the exclusions while a tunnel account carries it.
 #
 # /bin/cat holds the session channel open without running anything, so a client
 # that requests a shell is not disconnected. Port forwarding is untouched: a
@@ -199,13 +272,28 @@ harden_tunnel_accounts() {
   local marker="# >>> xnet tunnel-account hardening"
   local endmarker="# <<< xnet tunnel-account hardening"
 
-  # Drop any previous block first so this is idempotent and the exclusion list
-  # tracks a changed admin username instead of accumulating stale blocks.
+  # Drop any previous block first so this is idempotent and a regenerated
+  # exclusion list replaces the old one instead of accumulating stale blocks.
   if grep -qF "$marker" "$cfg"; then
     sed -i "\|^${marker}\$|,\|^${endmarker}\$|d" "$cfg"
   fi
 
-  # Build the exclusion list: root always, plus the panel's SSH admin when set.
+  local g groups="" admins="" tg tunnel_re
+  for g in $XNET_TUNNEL_GROUPS; do groups="${groups:+${groups},}${g}"; done
+  tunnel_re="^($(echo "$XNET_TUNNEL_GROUPS" | tr ' ' '|'))\$"
+  for g in $XNET_ADMIN_GROUPS; do
+    if id "$g" >/dev/null 2>&1; then
+      tg="$(id -nG "$g" 2>/dev/null | tr ' ' '\n' | grep -E "$tunnel_re" | head -n 1)"
+      if [ -n "$tg" ]; then
+        log "warning: '${g}' is the personal group of tunnel account '${g}' (${tg}) — not treated as an administrator group"
+        continue
+      fi
+    fi
+    groups="${groups},!${g}"
+    admins="${admins:+${admins}, }${g}"
+  done
+
+  # root never; plus the legacy single-admin override, honoured if set.
   local excl="*,!root"
   local admin="${XNET_SSH_ADMIN_USER:-}"
   if [ -n "$admin" ] && [ "$admin" != "root" ]; then
@@ -219,8 +307,8 @@ harden_tunnel_accounts() {
     echo ""
     echo "$marker"
     echo "# Panel SSH accounts are tunnel-only: no interactive shell, no TTY."
-    echo "# root and the panel SSH admin are excluded so the operator keeps shell access."
-    echo "Match Group ssh-tcp-users User ${excl}"
+    echo "# root and members of the administrator groups keep shell access."
+    echo "Match Group ${groups} User ${excl}"
     # ForceCommand runs INSTEAD of whatever the client asked for. The client's
     # command is exported as SSH_ORIGINAL_COMMAND and never executed, so
     # `ssh user@host <cmd>` cannot run anything. /bin/cat holds the session
@@ -239,10 +327,16 @@ harden_tunnel_accounts() {
     echo "    PermitUserRC no"
     echo "    X11Forwarding no"
     echo "    AllowAgentForwarding no"
+    # Panel accounts log in with a password. Cloud images turn password login
+    # off globally (Ubuntu's sshd_config.d/60-cloudimg-settings.conf), which
+    # rejected every tunnel account on this port while the admin's key login
+    # kept working. A Match block overrides the global value for these accounts
+    # only; administrators keep whatever the host configured.
+    echo "    PasswordAuthentication yes"
     echo "$endmarker"
   } >> "$cfg"
 
-  log "Hardening: panel SSH accounts on the main sshd are shell-free (excluded: root${admin:+, $admin})"
+  log "Hardening: panel SSH accounts on the main sshd are shell-free (excluded: root${admin:+, $admin}; groups: ${admins:-none})"
 
   # The secondary instances (WS / TLS / SlowDNS) serve ONLY panel tunnel
   # accounts — no administrator ever logs in through them — so they take the
@@ -716,6 +810,77 @@ dropbear_keepalive_flag() {
   [ "$interval" -gt 0 ] && echo "-K ${interval}"
 }
 
+# --- Main sshd_config safety net ---------------------------------------------
+# This script edits the config that governs remote access to the host, on every
+# panel start. A restart with a config sshd rejects stops the daemon outright —
+# on a socket-activated distro after the socket was already given up — so one
+# bad edit is a lockout that only console access repairs. So: main() snapshots
+# the file before anything touches it, and apply_openssh tests the result with
+# `sshd -t` BEFORE it disables socket activation or restarts anything.
+MAIN_SSHD_CFG="/etc/ssh/sshd_config"
+# The .bak suffix keeps xnet-ssh-info from treating the copy as a live config.
+MAIN_SSHD_SNAPSHOT="/etc/ssh/sshd_config.xnet-apply.bak"
+MAIN_SSHD_SNAPSHOT_TAKEN=0
+MAIN_SSHD_SNAPSHOT_VALID=0
+
+sshd_binary() {
+  local c
+  for c in /usr/sbin/sshd /sbin/sshd /usr/bin/sshd; do
+    [ -x "$c" ] && { echo "$c"; return 0; }
+  done
+  command -v sshd 2>/dev/null
+}
+
+# sshd_config_check prints sshd's complaint and returns non-zero when `sshd -t`
+# rejects the file. A host without an sshd binary counts as valid: there is
+# nothing to test with, and nothing to restart either.
+sshd_config_check() {
+  local f="$1" bin
+  bin="$(sshd_binary)"
+  [ -n "$bin" ] || return 0
+  # sshd -t refuses to run without its privilege-separation directory, which a
+  # socket-activated host only has while ssh.service is up — that would read as
+  # a broken config when it is not.
+  [ -d /run/sshd ] || { mkdir -p /run/sshd && chmod 0755 /run/sshd; } >/dev/null 2>&1
+  "$bin" -t -f "$f" 2>&1 >/dev/null | head -n 3
+  return "${PIPESTATUS[0]}"
+}
+
+snapshot_main_sshd() {
+  MAIN_SSHD_SNAPSHOT_TAKEN=0
+  MAIN_SSHD_SNAPSHOT_VALID=0
+  [ -f "$MAIN_SSHD_CFG" ] || return 0
+  if cp -p "$MAIN_SSHD_CFG" "$MAIN_SSHD_SNAPSHOT" 2>/dev/null; then
+    MAIN_SSHD_SNAPSHOT_TAKEN=1
+    sshd_config_check "$MAIN_SSHD_SNAPSHOT" >/dev/null && MAIN_SSHD_SNAPSHOT_VALID=1
+  else
+    log "warning: could not snapshot $MAIN_SSHD_CFG — a rejected edit cannot be rolled back this run"
+  fi
+}
+
+# main_sshd_safe_to_restart validates the edited main config. On failure it
+# restores the snapshot when that one was valid (so the file matches what the
+# running daemon accepted), flags the run, and returns non-zero: the caller then
+# leaves sshd, and its socket, exactly as they are.
+main_sshd_safe_to_restart() {
+  [ -f "$MAIN_SSHD_CFG" ] || return 0
+  local msg
+  msg="$(sshd_config_check "$MAIN_SSHD_CFG")" && return 0
+  HAD_ERROR=1
+  # "warning:" lines are what the panel shows the operator (extractScriptWarnings).
+  msg="$(printf '%s' "${msg:-no details}" | tr '\n' ' ' | sed 's/ *$//')"
+  if [ "$MAIN_SSHD_SNAPSHOT_TAKEN" = "1" ] && [ "$MAIN_SSHD_SNAPSHOT_VALID" = "1" ]; then
+    if cp -p "$MAIN_SSHD_SNAPSHOT" "$MAIN_SSHD_CFG" 2>/dev/null; then
+      log "warning: sshd -t rejected the new $MAIN_SSHD_CFG (${msg}) — the previous file was restored and sshd was NOT restarted"
+    else
+      log "warning: sshd -t rejected the new $MAIN_SSHD_CFG (${msg}) and restoring $MAIN_SSHD_SNAPSHOT failed — sshd was NOT restarted"
+    fi
+  else
+    log "warning: sshd -t rejects $MAIN_SSHD_CFG (${msg}), and already did before this run — sshd was NOT restarted"
+  fi
+  return 1
+}
+
 # --- OpenSSH (main sshd on port 22) -----------------------------------------
 apply_openssh() {
   local enabled port maxs
@@ -726,6 +891,35 @@ apply_openssh() {
 
   if [[ "$port" =~ ^[0-9]+$ ]]; then
     update_sshd_port /etc/ssh/sshd_config "$port"
+  fi
+
+  if [[ "$maxs" =~ ^[0-9]+$ ]] && [ "$maxs" -gt 0 ]; then
+    if grep -qiE '^[#[:space:]]*MaxSessions[[:space:]]' /etc/ssh/sshd_config; then
+      sed -i -E "s/^[#[:space:]]*MaxSessions[[:space:]].*/MaxSessions ${maxs}/I" /etc/ssh/sshd_config
+    else
+      echo "MaxSessions ${maxs}" >> /etc/ssh/sshd_config
+    fi
+  fi
+  grep -qiE '^[[:space:]]*AllowTcpForwarding[[:space:]]+yes' /etc/ssh/sshd_config || echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
+
+  # ANTI-LOCKOUT: before (re)starting sshd on the new port, make sure the admin
+  # is still permitted by AllowGroups and that the new port is reachable through
+  # any active firewall. Without these, a port change can lock the operator out.
+  ensure_login_group_membership
+  # Runs AFTER the anti-lockout so the exclusion list is applied on top of the
+  # membership it just guaranteed, and BEFORE the restart so both land together.
+  harden_tunnel_accounts
+
+  # Every edit to the main config is done; nothing has been restarted or
+  # switched yet. A config sshd rejects stops here, before the socket below is
+  # given up, so the daemon that is running now keeps serving logins.
+  if ! main_sshd_safe_to_restart; then
+    log "OpenSSH: port=${port} maxSessions=${maxs} NOT applied (config rejected)"
+    return 0
+  fi
+
+  if [ "$enabled" = "true" ] && [[ "$port" =~ ^[0-9]+$ ]]; then
+    open_fw_port "$port"
   fi
 
   # Modern Ubuntu/Debian default to SSH socket activation (ssh.socket). The
@@ -755,26 +949,6 @@ apply_openssh() {
       log "OpenSSH: disabled ${sock} (socket activation) — using classic ssh.service on port ${port}"
     fi
   fi
-  if [[ "$maxs" =~ ^[0-9]+$ ]] && [ "$maxs" -gt 0 ]; then
-    if grep -qiE '^[#[:space:]]*MaxSessions[[:space:]]' /etc/ssh/sshd_config; then
-      sed -i -E "s/^[#[:space:]]*MaxSessions[[:space:]].*/MaxSessions ${maxs}/I" /etc/ssh/sshd_config
-    else
-      echo "MaxSessions ${maxs}" >> /etc/ssh/sshd_config
-    fi
-  fi
-  grep -qiE '^[[:space:]]*AllowTcpForwarding[[:space:]]+yes' /etc/ssh/sshd_config || echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
-
-  # ANTI-LOCKOUT: before (re)starting sshd on the new port, make sure the admin
-  # is still permitted by AllowGroups and that the new port is reachable through
-  # any active firewall. Without these, a port change can lock the operator out.
-  ensure_login_group_membership
-  # Runs AFTER the anti-lockout so the exclusion list is applied on top of the
-  # membership it just guaranteed, and BEFORE the restart so both land together.
-  harden_tunnel_accounts
-  if [ "$enabled" = "true" ] && [[ "$port" =~ ^[0-9]+$ ]]; then
-    open_fw_port "$port"
-  fi
-
   local unit="ssh"
   systemctl list-unit-files ssh.service 2>/dev/null | grep -q ssh.service || unit="sshd"
   if [ "$enabled" = "true" ]; then restart_unit "$unit"; fi
@@ -810,12 +984,7 @@ apply_ws_sshd() {
   local ws_listen_port
   ws_listen_port="$(jget '.websocket.listenPort' '8880')"
   if [ "$enabled" = "true" ] && [[ "$ws_listen_port" =~ ^[0-9]+$ ]]; then
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-      ufw allow "${ws_listen_port}/tcp" >/dev/null 2>&1 || true
-    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-      firewall-cmd --permanent --add-port="${ws_listen_port}/tcp" >/dev/null 2>&1 || true
-      firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
+    open_fw_port "$ws_listen_port"
   fi
   log "WebSocket sshd: port=${port} enabled=${enabled}"
 }
@@ -1009,11 +1178,24 @@ apply_dropbear() {
   # hardcoding -c on a build that lacks it would leave the unit in a restart
   # loop and take the Dropbear port down completely. `dropbear -h` prints its
   # usage to stderr and exits non-zero, hence the redirect and the `|| true`.
+  #
+  # A build without -c is NOT started. Panel SSH accounts must never get a
+  # terminal, and such a daemon would hand every Dropbear account a real shell
+  # (it used to be started anyway, with a log line nobody saw). Stopping it is
+  # the only safe outcome; the "warning:" line is what the panel shows.
   local forced_cmd=""
+  if [ ! -x "$bin" ]; then
+    log "warning: dropbear is not installed (${bin} missing) — Dropbear was NOT started"
+    HAD_ERROR=1
+    return 0
+  fi
   if "$bin" -h 2>&1 | grep -qE '^[[:space:]]*-c[[:space:]]'; then
     forced_cmd="-c /bin/cat"
   else
-    log "WARNING: this dropbear build has no -c (forced command) flag — accounts on the Dropbear port can obtain a shell. Consider disabling Dropbear in the panel."
+    stop_unit dropbear
+    log "warning: this dropbear build has no -c (forced command) flag, so it would give SSH accounts a shell — Dropbear was NOT started. Install a newer dropbear, or disable Dropbear in the panel."
+    HAD_ERROR=1
+    return 0
   fi
   cat > /etc/systemd/system/dropbear.service <<UNIT
 [Unit]
@@ -1065,6 +1247,10 @@ main() {
   # run before the per-transport functions below, because those are what restart
   # the units — writing the directives afterwards would leave them unapplied
   # until the next unrelated restart.
+  #
+  # The snapshot comes before both: they edit the main sshd_config too, and a
+  # rollback has to return the file to the state the running daemon accepted.
+  snapshot_main_sshd
   apply_ssh_keepalive
   apply_ssh_banner
   apply_openssh

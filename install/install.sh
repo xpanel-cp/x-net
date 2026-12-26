@@ -1571,39 +1571,204 @@ EOF
   ok "Per-protocol SSH instances ready (WS:2222, TLS:2223, SlowDNS:2224)."
 }
 
+# Groups whose members are administrators of this host. They keep a real shell
+# on the main sshd; every other member of a panel protocol group is tunnel-only
+# there. MUST match XNET_ADMIN_GROUPS in xnet-ssh-apply, which writes the Match
+# block that enforces it. xnet-admins is X-NET's own group for an operator who
+# is in none of the distro's admin groups; the panel never adds anyone to it.
+XNET_ADMIN_GROUPS="sudo admin wheel google-sudoers xnet-admins"
+
+# sshd_check_config runs `sshd -t` on the main config. sshd refuses to test
+# without its privilege-separation directory, which a socket-activated host only
+# has while ssh.service runs — without this the check failed on a healthy
+# config and the restriction below was silently rolled back.
+sshd_check_config() {
+  [ -d /run/sshd ] || { mkdir -p /run/sshd && chmod 0755 /run/sshd; } >/dev/null 2>&1 || true
+  sshd -t >/dev/null 2>&1
+}
+
+# xnet_admin_members lists the accounts in the administrator groups, one per
+# line. A group that is only some account's personal group of the same name is
+# not an administrator group (xnet-ssh-apply skips it the same way).
+# Always returns 0: the installer runs under `set -e -o pipefail`, and its
+# caller takes the output through a command substitution.
+xnet_admin_members() {
+  local g line members
+  for g in $XNET_ADMIN_GROUPS; do
+    line="$(getent group "$g" 2>/dev/null)" || continue
+    if id "$g" >/dev/null 2>&1 && id -nG "$g" 2>/dev/null | tr ' ' '\n' \
+        | grep -qE '^ssh-(tcp|ws|tls|slowdns|dropbear)-users$'; then
+      continue
+    fi
+    members="$(echo "$line" | cut -d: -f4)"
+    if [ -n "$members" ]; then
+      echo "$members" | tr ',' '\n'
+    fi
+  done | sed '/^$/d' | sort -u
+  return 0
+}
+
 # harden_main_sshd restricts the main OpenSSH daemon (port 22) to ssh-tcp-users
-# so users created for tunnel protocols (Dropbear/WS/TLS/SlowDNS) can NOT open a
-# shell on port 22. To avoid ever locking the operator out, root, the invoking
-# sudo user and every currently logged-in user are added to ssh-tcp-users first,
-# and the new config is validated with `sshd -t` before the service is restarted
-# (the AllowGroups line is rolled back if validation fails). Idempotent; runs on
-# install, upgrade and reinstall.
+# so users created for tunnel protocols (Dropbear/WS/TLS/SlowDNS) can NOT log in
+# on port 22, and prepares the administrator exclusion that keeps the operator's
+# own shell once xnet-ssh-apply makes panel accounts tunnel-only there.
+#
+# Lockout protection, in order:
+#   - the pristine file is kept once (sshd_config.xnet.orig) and every run makes
+#     its own timestamped backup; a config `sshd -t` rejects is replaced by that
+#     backup as a whole, so nothing half-edited is ever restarted with;
+#   - the invoking sudo user, and any account listed in XNET_SSH_ADMIN_USERS,
+#     join xnet-admins — they keep a shell even if they are in no distro admin
+#     group;
+#   - root, the administrators, the invoking user and every logged-in user are
+#     added to ssh-tcp-users, so AllowGroups cannot shut them out of port 22.
+#
+# Logged-in users are NOT made administrators: on an older install a panel
+# account could still hold an interactive session, and a panel account must
+# never get a shell. The operator is told which accounts keep one.
+# Idempotent; runs on install, upgrade and reinstall.
 harden_main_sshd() {
-  [ -f /etc/ssh/sshd_config ] || return 0
-  for grp in ssh-tcp-users ssh-ws-users ssh-tls-users ssh-slowdns-users ssh-dropbear-users; do
+  local cfg=/etc/ssh/sshd_config
+  [ -f "$cfg" ] || return 0
+  local grp
+  for grp in ssh-tcp-users ssh-ws-users ssh-tls-users ssh-slowdns-users ssh-dropbear-users xnet-admins; do
     groupadd -f "$grp" >/dev/null 2>&1 || true
   done
-  # Preserve shell access for the people who must keep it.
-  local keep u
-  keep="root ${SUDO_USER:-}"
+
+  # The .orig/.bak suffixes keep xnet-ssh-info from treating a copy as a live
+  # sshd config (it would append its Match section to it).
+  [ -f /etc/ssh/sshd_config.xnet.orig ] || cp -p "$cfg" /etc/ssh/sshd_config.xnet.orig 2>/dev/null || true
+  local backup
+  backup="/etc/ssh/sshd_config.xnet-$(date -u +%Y%m%d-%H%M%S).bak"
+  if ! cp -p "$cfg" "$backup" 2>/dev/null; then
+    warn "Could not back up ${cfg} — the main sshd was left unchanged."
+    return 0
+  fi
+  # Keep the five most recent per-run backups.
+  ls -1t /etc/ssh/sshd_config.xnet-*.bak 2>/dev/null | tail -n +6 | xargs -r rm -f -- 2>/dev/null || true
+
+  local u
+  for u in ${SUDO_USER:-} ${XNET_SSH_ADMIN_USERS:-}; do
+    [ -n "$u" ] && [ "$u" != "root" ] || continue
+    if id "$u" >/dev/null 2>&1; then
+      usermod -aG xnet-admins "$u" >/dev/null 2>&1 || true
+    else
+      warn "XNET_SSH_ADMIN_USERS: no such user '${u}' — skipped."
+    fi
+  done
+
+  local admins keep
+  admins="$(xnet_admin_members | tr '\n' ' ')"
+  keep="root ${SUDO_USER:-} ${admins}"
   for u in $(who 2>/dev/null | awk '{print $1}' | sort -u); do
     keep="$keep $u"
   done
-  keep="$(echo "$keep" | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+  keep="$(echo "$keep" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')"
   for u in $keep; do
-    [ -n "$u" ] || continue
     id "$u" >/dev/null 2>&1 && usermod -aG ssh-tcp-users "$u" >/dev/null 2>&1 || true
   done
-  # Restrict port 22 to ssh-tcp-users only.
-  sed -i '/^[[:space:]]*AllowGroups/d' /etc/ssh/sshd_config
-  echo "AllowGroups ssh-tcp-users" >> /etc/ssh/sshd_config
-  if sshd -t >/dev/null 2>&1; then
+
+  # Restrict port 22 to ssh-tcp-users only. The line goes ABOVE the first Match
+  # block: appended after one (and on an upgrade the panel's Match blocks are at
+  # the end of the file), it would belong to that block instead of the server.
+  sed -i '/^[[:space:]]*AllowGroups/d' "$cfg"
+  if grep -qiE '^[[:space:]]*Match[[:space:]]' "$cfg"; then
+    if awk 'BEGIN{d=0} !d && tolower($0) ~ /^[[:space:]]*match[[:space:]]/ {print "AllowGroups ssh-tcp-users"; d=1} {print}' \
+        "$cfg" > "${cfg}.xnet-tmp"; then
+      # cat >, not mv: keeps the file's owner, mode and inode.
+      cat "${cfg}.xnet-tmp" > "$cfg" || cat "$backup" > "$cfg" || true
+    fi
+    rm -f "${cfg}.xnet-tmp"
+  else
+    echo "AllowGroups ssh-tcp-users" >> "$cfg"
+  fi
+
+  if sshd_check_config; then
     systemctl restart sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || true
     ok "Main sshd restricted to ssh-tcp-users (tunnel users blocked on port 22)."
   else
-    warn "sshd config validation failed — reverting AllowGroups to avoid lockout."
-    sed -i '/^[[:space:]]*AllowGroups[[:space:]][[:space:]]*ssh-tcp-users[[:space:]]*$/d' /etc/ssh/sshd_config
+    cat "$backup" > "$cfg"
+    warn "sshd rejected the edited config — ${cfg} restored from ${backup}; sshd was not restarted."
+    return 0
   fi
+
+  # Tell the operator, in plain words, who keeps a shell on port 22.
+  local shells="root" forced=""
+  for u in $admins; do
+    [ "$u" = "root" ] || shells="$shells, $u"
+  done
+  for u in $(who 2>/dev/null | awk '{print $1}' | sort -u); do
+    [ "$u" = "root" ] && continue
+    echo " $admins " | grep -q " $u " && continue
+    forced="${forced:+$forced, }$u"
+  done
+  info "Shell access on the main SSH port is kept for: ${shells}"
+  info "Accounts created by the panel are tunnel-only there (no terminal)."
+  if [ -n "$forced" ]; then
+    warn "Logged in now but NOT an administrator: ${forced}"
+    warn "  These become tunnel-only on the main SSH port. To keep a shell for one:"
+    warn "  usermod -aG xnet-admins <user>   (then: systemctl restart xnet)"
+  fi
+}
+
+# ----- SSH firewall choice ----------------------------------------------------
+# Some images (Oracle Cloud's Ubuntu is the common one) ship an iptables INPUT
+# chain that rejects every port not listed in it, with no ufw or firewalld in
+# front. A new SSH / Dropbear / WebSocket port set in the panel was unreachable
+# there however correctly the service listened. xnet-ssh-apply can open those
+# ports in iptables itself; this asks whether it may. The answer is stored in
+# SSH_FW_CONF (XNET_SSH_IPTABLES=yes|no) and read on every apply — a missing
+# file means yes.
+SSH_FW_CONF="/etc/xnet/ssh-firewall.conf"
+
+write_ssh_firewall_conf() {
+  mkdir -p "$(dirname "$SSH_FW_CONF")"
+  {
+    echo "# Written by the X-NET installer. Read by /opt/xnet/xnet-ssh-apply."
+    echo "# yes = open SSH ports in a plain iptables INPUT chain when no ufw/firewalld is active."
+    echo "XNET_SSH_IPTABLES=$1"
+  } > "$SSH_FW_CONF"
+  chmod 644 "$SSH_FW_CONF"
+}
+
+# prompt_ssh_firewall asks on a fresh install, and on an upgrade only when no
+# answer is stored yet. XNET_SSH_IPTABLES=yes|no answers without a prompt. With
+# no terminal (the panel's own updater) nothing is asked and nothing written:
+# the default applies until someone answers.
+prompt_ssh_firewall() {
+  local choice=""
+  if [ -n "${XNET_SSH_IPTABLES:-}" ]; then
+    case "$(echo "$XNET_SSH_IPTABLES" | tr '[:upper:]' '[:lower:]')" in
+      1|y|yes|true|on) choice="yes" ;;
+      2|n|no|false|off) choice="no" ;;
+      *) warn "XNET_SSH_IPTABLES='${XNET_SSH_IPTABLES}' is not yes/no — using the default (yes)."; choice="yes" ;;
+    esac
+    write_ssh_firewall_conf "$choice"
+    ok "SSH ports in iptables: ${choice} (from XNET_SSH_IPTABLES)"
+    return 0
+  fi
+  if [ "$IS_UPGRADE" = "true" ] && [ -f "$SSH_FW_CONF" ]; then
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    info "SSH ports in iptables: default (yes) — set XNET_SSH_IPTABLES=no to change."
+    return 0
+  fi
+  echo
+  echo -e "${C_BOLD}  SSH ports in iptables${C_RESET}"
+  echo -e "  Some servers (e.g. Oracle Cloud) block every port in iptables except a few."
+  echo -e "  Open the SSH / Dropbear / WebSocket ports you set in the panel in iptables"
+  echo -e "  automatically when no ufw or firewalld is active?"
+  echo -e "    ${C_BOLD}1${C_RESET}) YES  ${C_BOLD}[default]${C_RESET}"
+  echo -e "    ${C_BOLD}2${C_RESET}) NO"
+  local c=""
+  read -r -p "  Choose [1-2, default 1]: " c || c=""
+  case "${c:-1}" in
+    2) choice="no" ;;
+    *) choice="yes" ;;
+  esac
+  write_ssh_firewall_conf "$choice"
+  ok "SSH ports in iptables: ${choice}"
 }
 
 # ----- deploy files -----------------------------------------------------------
@@ -2494,6 +2659,7 @@ main() {
     # Upgrade never changes the operator's existing timezone unless they pass
     # XNET_TIMEZONE explicitly (configure_timezone is a no-op otherwise).
     configure_timezone
+    prompt_ssh_firewall
     deploy_files
     configure_sudoers
     sm_prepare_secrets
@@ -2515,6 +2681,7 @@ main() {
     prompt_port
     prompt_role
     prompt_timezone
+    prompt_ssh_firewall
     echo
     configure_timezone
     deploy_files
