@@ -108,6 +108,8 @@ xnet ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /bin/systemctl daemo
 # Privileged helpers (trailing-arg wildcard is permitted by sudo)
 xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-ssh-apply, /opt/xnet/xnet-ssh-apply *
 xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-cert-install, /opt/xnet/xnet-cert-install *
+# Dashboard disk cleanup: a fixed script, allowed only WITHOUT arguments ("").
+xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-disk-cleanup ""
 # Any authenticated SSH user may read their own account stats.
 # The Defaults !requiretty directive is not portable; omit it to keep the sudoers
 # fragment valid across distributions.

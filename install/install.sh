@@ -772,6 +772,142 @@ configure_logrotate() {
   ok "Log rotation configured successfully (${uncovered[*]} → ${XNET_LOGROTATE_FILE})"
 }
 
+# ----- keep the core's log out of /var/log/syslog -----------------------------
+# sing-box writes its log to stdout, which journald stores. On Debian and Ubuntu
+# rsyslog then copies every line into /var/log/syslog too. journald bounds its
+# own size (10% of the filesystem, and it keeps 15% free); /var/log/syslog has
+# no size bound: the distribution rotates it weekly, whatever it holds.
+#
+# Since 1.5.1 the core logs only warnings and errors, yet a node still writes
+# thousands of error lines an hour (connections the network drops before the
+# VLESS header arrives, internet scanners), and any burst (an attack, an outage,
+# a bug like the WARP self-loop fixed in 1.5.1) went straight into the unbounded
+# copy. On a 10 GB test node, 672.8 of the 677 MB in /var/log/syslog was
+# sing-box. (TASKS_DISK_FULL_2026-12-27.md, D5)
+#
+# So lines whose program name is exactly `sing-box` are dropped from rsyslog.
+# They stay in the journal (`journalctl -u sing-box`). Nothing in the panel reads
+# /var/log/syslog or the core's log, and every other program still reaches
+# /var/log/syslog as before.
+#
+# Safety, in order:
+#   - no rsyslog (minimal images), nothing is done;
+#   - a configuration that ALREADY fails `rsyslogd -N1` is left alone, so the
+#     installer never touches a host whose logging it cannot vouch for;
+#   - the result is validated again with our file in place, and the previous
+#     state is put back if it fails, or if rsyslog then fails to restart;
+#   - no existing log is touched, and an identical re-run changes nothing.
+# The installer runs under `set -Eeuo pipefail` with an ERR trap, so every
+# command that can fail sits in a condition: this step can warn, never abort.
+#
+# The paths are overridable ONLY for scripts/test-rsyslog-singbox.sh.
+XNET_RSYSLOG_DIR="${XNET_RSYSLOG_DIR:-/etc/rsyslog.d}"
+XNET_RSYSLOG_CONF="${XNET_RSYSLOG_CONF:-/etc/rsyslog.conf}"
+XNET_RSYSLOG_FILE="${XNET_RSYSLOG_DIR}/20-xnet-singbox.conf"
+
+# rs_config_valid reports whether rsyslog accepts its whole configuration.
+# `-N1` only parses and checks it; nothing is started, opened or written.
+rs_config_valid() {
+  rsyslogd -N1 -f "$XNET_RSYSLOG_CONF" >/dev/null 2>&1
+}
+
+# rs_restart applies the configuration. rsyslog reads it only at start, and
+# try-restart does nothing when rsyslog is not running.
+rs_restart() {
+  systemctl try-restart rsyslog.service >/dev/null 2>&1
+}
+
+# rs_put_back <saved-copy-or-empty> restores our rule file to what it was before
+# this run: the saved copy, or no file at all. Removes the saved copy.
+rs_put_back() {
+  local prev="$1"
+  if [ -n "$prev" ]; then
+    cp -p "$prev" "$XNET_RSYSLOG_FILE" 2>/dev/null || rm -f "$XNET_RSYSLOG_FILE" || true
+    rm -f "$prev" || true
+  else
+    rm -f "$XNET_RSYSLOG_FILE" || true
+  fi
+}
+
+configure_rsyslog_singbox() {
+  if [ "$(uname -s)" != "Linux" ]; then
+    return 0
+  fi
+  if ! command -v rsyslogd >/dev/null 2>&1 || [ ! -d "$XNET_RSYSLOG_DIR" ]; then
+    return 0   # no rsyslog: the core's log already lives only in the journal
+  fi
+
+  local tmp
+  tmp="$(mktemp 2>/dev/null)" || { warn "Could not create a temporary file — sing-box log stays in /var/log/syslog."; return 0; }
+  if ! {
+    echo "# Managed by the X-NET installer. Rewritten on every install/upgrade."
+    echo "#"
+    echo "# The sing-box core's log is kept in the journal only:  journalctl -u sing-box"
+    echo "# journald bounds its own size; /var/log/syslog is not size-bounded, and a"
+    echo "# busy node's core log filled the disk there. Other programs are unaffected."
+    echo "# To undo:  rm ${XNET_RSYSLOG_FILE} && systemctl restart rsyslog"
+    echo "if \$programname == 'sing-box' then stop"
+  } > "$tmp"; then
+    rm -f "$tmp"
+    warn "Could not write a temporary file — sing-box log stays in /var/log/syslog."
+    return 0
+  fi
+
+  if [ -f "$XNET_RSYSLOG_FILE" ] && cmp -s "$tmp" "$XNET_RSYSLOG_FILE"; then
+    rm -f "$tmp"
+    ok "sing-box log already kept out of /var/log/syslog"
+    return 0
+  fi
+
+  if ! rs_config_valid; then
+    rm -f "$tmp"
+    warn "rsyslog's current configuration does not validate (see: rsyslogd -N1) — leaving it untouched."
+    warn "sing-box log stays in /var/log/syslog on this host."
+    return 0
+  fi
+
+  # Keep what is there now, so any failure below can put it back exactly.
+  local prev=""
+  if [ -f "$XNET_RSYSLOG_FILE" ]; then
+    if ! prev="$(mktemp 2>/dev/null)" || ! cp -p "$XNET_RSYSLOG_FILE" "$prev" 2>/dev/null; then
+      rm -f "$tmp" ${prev:+"$prev"}
+      warn "Could not back up ${XNET_RSYSLOG_FILE} — leaving it untouched."
+      return 0
+    fi
+  fi
+
+  if ! install -m 0644 "$tmp" "$XNET_RSYSLOG_FILE" 2>/dev/null; then
+    rm -f "$tmp"
+    rs_put_back "$prev"
+    warn "Could not write ${XNET_RSYSLOG_FILE} — sing-box log stays in /var/log/syslog."
+    return 0
+  fi
+  rm -f "$tmp"
+
+  if ! rs_config_valid; then
+    rs_put_back "$prev"
+    warn "rsyslog rejected the sing-box rule — the previous configuration was restored."
+    return 0
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    rm -f ${prev:+"$prev"}
+    ok "sing-box log will be kept out of /var/log/syslog once rsyslog restarts"
+    return 0
+  fi
+  if ! rs_restart; then
+    rs_put_back "$prev"
+    if rs_restart; then
+      warn "rsyslog failed to restart with the sing-box rule — the previous configuration was restored."
+    else
+      warn "rsyslog failed to restart; the sing-box rule was withdrawn. Check: systemctl status rsyslog"
+    fi
+    return 0
+  fi
+  rm -f ${prev:+"$prev"}
+  ok "sing-box log is now kept in the journal only, not /var/log/syslog (journalctl -u sing-box)"
+}
+
 # ----- install sing-box core --------------------------------------------------
 # The panel/agent shells out to the sing-box binary to apply inbound configs and
 # to collect per-user traffic. We pin an exact version and (re)install it when
@@ -1844,9 +1980,11 @@ deploy_files() {
   # xnet-fix-sudoers is in this list because the sudoers failure path below
   # tells the operator to run it. It was never copied, so that instruction sent
   # them looking for a file that is not on the machine.
+  # xnet-disk-cleanup is the dashboard's disk "Free up" action; it runs as root
+  # through a sudoers rule that allows it only without arguments.
   for script in xnet-install-sshd.sh xnet-cert-install.sh healthcheck.sh \
                 xnet-fix-banner.sh xnet-diag-banner.sh xnet-diag-traffic.sh \
-                xnet-fix-sudoers.sh; do
+                xnet-fix-sudoers.sh xnet-disk-cleanup.sh; do
     if [ -f "$SCRIPT_DIR/$script" ]; then
       install -m 0755 "$SCRIPT_DIR/$script" "${INSTALL_DIR}/${script%.sh}"
     fi
@@ -1981,6 +2119,8 @@ xnet ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /bin/systemctl daemo
 # Privileged helpers (trailing-arg wildcard is permitted by sudo)
 xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-ssh-apply, /opt/xnet/xnet-ssh-apply *
 xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-cert-install, /opt/xnet/xnet-cert-install *
+# Dashboard disk cleanup: a fixed script, allowed only WITHOUT arguments ("").
+xnet ALL=(root) NOPASSWD: /opt/xnet/xnet-disk-cleanup ""
 # SSH user account info: any authenticated SSH user may run xnet-ssh-info to
 # see their own account stats (expiry, traffic, max-login). The script prints
 # only the row matching the supplied username and never modifies anything.
@@ -2648,6 +2788,7 @@ main() {
   install_deps
   persist_tcp_early_demux
   configure_logrotate
+  configure_rsyslog_singbox
   install_singbox
   install_ssh_subsystems
 
